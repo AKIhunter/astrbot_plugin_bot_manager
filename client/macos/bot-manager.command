@@ -11,7 +11,7 @@
 set -u
 
 APP_NAME="Bot Manager 客户端"
-APP_VERSION="2.2.5"
+APP_VERSION="2.2.7"
 CFG_DIR="$HOME/.config/bot-manager-client"
 CFG_FILE="$CFG_DIR/settings.json"
 LOG_DIR="$HOME/Library/Logs/BotManagerClient"
@@ -21,17 +21,24 @@ PID_FILE="$CFG_DIR/tunnel.pid"
 KNOWN_HOSTS="$CFG_DIR/known_hosts"
 
 PANEL_PORT=17321
-RESET_SCRIPT="/opt/bot-manager/current/reset-service-password.py"
 KEYCHAIN_SERVICE="bot-manager-client"
 
-# 面板里「新窗口打开」的三个入口：链接在本机浏览器打开，所以隧道要映射同名端口
-SERVICE_PORTS="6185 5099 6081"
+# 密码重置需要 root + 管理员私钥：服务端把客户端私钥限制为只能端口转发。
+# 默认沿用服务端管理工具的位置，可在「设置」里改。
+ADMIN_USER="root"
+ADMIN_KEY_PATH="$HOME/.ssh/bot_manager_admin__"
+
+# 面板里「新窗口打开」的三项固定指向本机 6185/5099/6081（与服务器端口同号），
+# 隧道必须同号转发，否则面板链接仍指向 127.0.0.1:6185 这类固定地址。
+SERVICE_FORWARDS="6185:6185 5099:5099 6081:6081"
 
 # 允许覆盖：Homebrew 的 ssh 通常比系统自带的新，SSH_ASKPASS_REQUIRE 支持更好
 SSH_BIN="${BM_SSH_BIN:-/usr/bin/ssh}"
 KEYGEN_BIN="${BM_SSH_KEYGEN:-/usr/bin/ssh-keygen}"
 ASKPASS_FILE=""
 TUNNEL_PID=0
+UI_MODE="${BM_UI_MODE:-text}"
+UI_ERROR=""
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -62,6 +69,10 @@ die() {
 
 alert() {
     local title="$1" message="$2" icon="${3:-caution}"
+    if [ "$UI_MODE" = "text" ]; then
+        printf '\n[%s]\n%s\n\n' "$title" "$message" >&2
+        return 0
+    fi
     osascript >/dev/null 2>&1 <<APPLESCRIPT
 tell application "System Events"
     display dialog "$(escape_applescript "$message")" with title "$(escape_applescript "$title")" buttons {"好"} default button 1 with icon $icon
@@ -73,10 +84,84 @@ escape_applescript() {
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+# 图形菜单不可用时退回终端菜单；只有显式 BM_UI_MODE=gui 才会检查权限。
+detect_ui() {
+    if ! command -v osascript >/dev/null 2>&1; then
+        UI_MODE=text
+        UI_ERROR="找不到 osascript"
+        return 0
+    fi
+    local probe
+    probe="$(osascript -e 'tell application "System Events" to return name' 2>&1)"
+    # 成功时输出恰好是 "System Events"；失败信息里也可能包含这个词，必须精确比较
+    if [ "$probe" = "System Events" ]; then
+        UI_MODE=gui
+    else
+        UI_MODE=text
+        UI_ERROR="$probe"
+    fi
+}
+
+# 选择列表：GUI 用 AppleScript，文本模式用编号
+choose_list() {
+    local title="$1" prompt="$2" item alist="" result i n
+    shift 2
+    if [ "$UI_MODE" = "text" ]; then
+        # 菜单本身走 stderr，stdout 只输出被选中的项（供 $(...) 捕获）
+        printf '\n%s\n%s\n' "$title" "$prompt" >&2
+        i=1
+        for item in "$@"; do
+            printf '  %s) %s\n' "$i" "$item" >&2
+            i=$((i + 1))
+        done
+        printf '请输入序号（直接回车取消）: ' >&2
+        read -r n || return 1
+        [ -z "$n" ] && return 1
+        case "$n" in *[!0-9]*) return 1 ;; esac
+        [ "$n" -ge 1 ] && [ "$n" -le "$#" ] || return 1
+        i=1
+        for item in "$@"; do
+            if [ "$i" -eq "$n" ]; then
+                printf '%s' "$item"
+                return 0
+            fi
+            i=$((i + 1))
+        done
+        return 1
+    fi
+
+    for item in "$@"; do
+        alist="$alist\"$(escape_applescript "$item")\", "
+    done
+    alist="${alist%, }"
+    result="$(osascript 2>&1 <<APPLESCRIPT
+tell application "System Events"
+    set r to choose from list {$alist} with title "$(escape_applescript "$title")" with prompt "$(escape_applescript "$prompt")" default items {"$(escape_applescript "$1")"}
+    if r is false then return ""
+    return item 1 of r
+end tell
+APPLESCRIPT
+)" || {
+        say "图形菜单失败：$(printf '%s' "$result" | tr '\n' ' ')"
+        say "已切换到终端菜单。若要恢复图形界面：系统设置 → 隐私与安全性 → 自动化，允许终端控制 System Events。"
+        UI_MODE=text
+        choose_list "$title" "$prompt" "$@"
+        return
+    }
+    printf '%s' "$result"
+}
+
 # 单行输入；取消返回非 0
 prompt_text() {
     local title="$1" message="$2" default_value="${3:-}"
     local result
+    if [ "$UI_MODE" = "text" ]; then
+        printf '%s（%s）[%s]: ' "$title" "$message" "$default_value" >&2
+        read -r result || return 1
+        [ -z "$result" ] && result="$default_value"
+        printf '%s' "$result"
+        return 0
+    fi
     result="$(osascript 2>/dev/null <<APPLESCRIPT
 tell application "System Events"
     set r to display dialog "$(escape_applescript "$message")" with title "$(escape_applescript "$title")" default answer "$(escape_applescript "$default_value")" buttons {"取消", "确定"} default button 2
@@ -91,6 +176,13 @@ APPLESCRIPT
 prompt_secret() {
     local title="$1" message="$2"
     local result
+    if [ "$UI_MODE" = "text" ]; then
+        printf '%s（%s）: ' "$title" "$message" >&2
+        IFS= read -rs result || { printf '\n' >&2; return 1; }
+        printf '\n' >&2
+        printf '%s' "$result"
+        return 0
+    fi
     result="$(osascript 2>/dev/null <<APPLESCRIPT
 tell application "System Events"
     set r to display dialog "$(escape_applescript "$message")" with title "$(escape_applescript "$title")" default answer "" with hidden answer buttons {"取消", "确定"} default button 2
@@ -102,7 +194,17 @@ APPLESCRIPT
 }
 
 confirm() {
-    local title="$1" message="$2"
+    local title="$1" message="$2" answer
+    # GUI 已经在自己的窗口里确认过，避免无终端输入时卡在这里
+    [ "${BM_ASSUME_CONFIRM:-0}" = "1" ] && return 0
+    if [ "$UI_MODE" = "text" ]; then
+        printf '\n%s\n%s [y/N] ' "$title" "$message" >&2
+        read -r answer || return 1
+        case "$answer" in
+            y|Y|yes|YES) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
     osascript >/dev/null 2>&1 <<APPLESCRIPT
 tell application "System Events"
     display dialog "$(escape_applescript "$message")" with title "$(escape_applescript "$title")" buttons {"取消", "继续"} default button 2
@@ -132,7 +234,11 @@ json_escape() {
 }
 
 write_settings() {
-    local host="$1" port="$2" user="$3" key="$4" local_port="$5" autobrowser="$6" panel_user="$7"
+    local host="$1" port="$2" user="$3" key="$4" local_port="$5" autobrowser="$6" panel_user="$7" admin_key="$8"
+    # 登录密钥来源：imported（服务器提供私钥）/ generated（本地生成后上传公钥）。
+    # 终端设置菜单不修改它，沿用配置文件里的旧值。
+    local key_mode="${9:-$(json_get keyMode)}"
+    [ -n "$key_mode" ] || key_mode="imported"
     ensure_dirs
     cat > "$CFG_FILE" <<JSON
 {
@@ -140,9 +246,11 @@ write_settings() {
   "serverPort": "$(json_escape "$port")",
   "serverUser": "$(json_escape "$user")",
   "keyPath": "$(json_escape "$key")",
+  "keyMode": "$(json_escape "$key_mode")",
   "localPort": "$(json_escape "$local_port")",
   "openBrowser": $autobrowser,
-  "panelUser": "$(json_escape "$panel_user")"
+  "panelUser": "$(json_escape "$panel_user")",
+  "adminKeyPath": "$(json_escape "$admin_key")"
 }
 JSON
     chmod 600 "$CFG_FILE"
@@ -152,11 +260,13 @@ JSON
 load_settings() {
     SERVER_HOST="$(json_get serverHost)"
     SERVER_PORT="$(json_get serverPort)"; [ -n "$SERVER_PORT" ] || SERVER_PORT=22
-    SERVER_USER="$(json_get serverUser)"; [ -n "$SERVER_USER" ] || SERVER_USER=root
+    SERVER_USER="$(json_get serverUser)"; [ -n "$SERVER_USER" ] || SERVER_USER=""
     KEY_PATH="$(json_get keyPath)"
+    KEY_MODE="$(json_get keyMode)"; [ -n "$KEY_MODE" ] || KEY_MODE=imported
     LOCAL_PORT="$(json_get localPort)"; [ -n "$LOCAL_PORT" ] || LOCAL_PORT=$PANEL_PORT
     OPEN_BROWSER="$(json_get_bool openBrowser true)"
     PANEL_USER="$(json_get panelUser)"; [ -n "$PANEL_USER" ] || PANEL_USER=admin
+    ADMIN_KEY_PATH="$(json_get adminKeyPath)"; [ -n "$ADMIN_KEY_PATH" ] || ADMIN_KEY_PATH="$HOME/.ssh/bot_manager_admin__"
 }
 
 settings_complete() {
@@ -206,6 +316,8 @@ ssh_common_args() {
         "-o" "ConnectTimeout=10" \
         "-o" "StrictHostKeyChecking=accept-new" \
         "-o" "UserKnownHostsFile=$KNOWN_HOSTS" \
+        "-o" "IdentitiesOnly=yes" \
+        "-o" "IdentityAgent=none" \
         "-o" "LogLevel=ERROR" \
         "-o" "ServerAliveInterval=30" \
         "-o" "ServerAliveCountMax=3"
@@ -213,17 +325,40 @@ ssh_common_args() {
 
 run_ssh() {
     # 处理口令私钥：有口令就挂 askpass，没有就 BatchMode
-    local passphrase
+    # 默认不把终端输入交给 ssh；重置密码这类需要管道喂 stdin 的调用设 BM_SSH_KEEP_STDIN=1
+    local passphrase stdin_src=/dev/null
+    local -a base=()
+    [ "${BM_SSH_KEEP_STDIN:-0}" = "1" ] && stdin_src=/dev/stdin
+    # 连接测试、密码重置也必须使用设置里的端口、私钥和 known_hosts
+    while IFS= read -r line; do
+        base+=("$line")
+    done <<EOF
+$(ssh_common_args)
+EOF
+    base+=(-i "$KEY_PATH")
     passphrase="$(keychain_get "key-passphrase")"
     if [ -n "$passphrase" ]; then
         install_askpass
         SSH_ASKPASS="$ASKPASS_FILE" SSH_ASKPASS_REQUIRE=force BM_ASKPASS_ACCOUNT="key-passphrase" \
-            "$SSH_BIN" "$@" </dev/null
+            "$SSH_BIN" "${base[@]}" "$@" < "$stdin_src"
         local code=$?
         cleanup_askpass
         return $code
     fi
-    "$SSH_BIN" -o BatchMode=yes "$@" </dev/null
+    "$SSH_BIN" -o BatchMode=yes "${base[@]}" "$@" < "$stdin_src"
+}
+
+run_admin_script() {
+    # 管理员通道：root + 管理员私钥，stdin 传入远端 bash 脚本。
+    # 客户端私钥的 authorized_keys 是 restrict,command="/bin/false"，不能执行命令。
+    local -a base=()
+    while IFS= read -r line; do
+        base+=("$line")
+    done <<EOF
+$(ssh_common_args)
+EOF
+    base+=(-i "$ADMIN_KEY_PATH" -o BatchMode=yes)
+    "$SSH_BIN" -T "${base[@]}" "$ADMIN_USER@$SERVER_HOST" "bash -s"
 }
 
 # ---------------------------------------------------------------- 端口与隧道
@@ -254,36 +389,55 @@ wait_port() {
     return 1
 }
 
+free_probe_port() {
+    # 连接测试只临时占用一个本地端口，避开面板和三个服务端口
+    local port=17400
+    while [ "$port" -lt 17500 ]; do
+        if ! port_listening "$port"; then
+            printf '%s' "$port"
+            return 0
+        fi
+        port=$((port + 1))
+    done
+    return 1
+}
+
 panel_healthy() {
     local port="$1"
     curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/health" 2>/dev/null | grep -q '^200$'
 }
 
 tunnel_pid() {
-    local pid=""
+    local pid="" name
     if [ -f "$PID_FILE" ]; then
         pid="$(tr -dc '0-9' < "$PID_FILE")"
     fi
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-        printf '%s' "$pid"
-        return 0
+        # PID 可能已被系统复用，只有确认进程仍是 ssh 才认这个隧道
+        name="$(ps -p "$pid" -o comm= 2>/dev/null)"
+        case "$name" in
+            ssh|*/ssh) printf '%s' "$pid"; return 0 ;;
+        esac
+        rm -f "$PID_FILE"
     fi
     return 1
 }
 
 start_tunnel() {
     ensure_dirs
-    local port skip=""
+    local pair local_svc remote_svc skip=""
     local -a forwards=()
     local -a args=()
     forwards+=("127.0.0.1:$LOCAL_PORT:127.0.0.1:$PANEL_PORT")
-    for port in $SERVICE_PORTS; do
-        [ "$port" = "$LOCAL_PORT" ] && continue
-        if port_listening "$port"; then
-            skip="$skip $port"
+    for pair in $SERVICE_FORWARDS; do
+        local_svc="${pair%%:*}"
+        remote_svc="${pair##*:}"
+        [ "$local_svc" = "$LOCAL_PORT" ] && continue
+        if port_listening "$local_svc"; then
+            skip="$skip $local_svc"
             continue
         fi
-        forwards+=("127.0.0.1:$port:127.0.0.1:$port")
+        forwards+=("127.0.0.1:$local_svc:127.0.0.1:$remote_svc")
     done
     [ -n "$skip" ] && log "本机端口被占用，已跳过转发：$skip"
 
@@ -298,7 +452,7 @@ EOF
     for forward in "${forwards[@]}"; do
         args+=(-L "$forward")
     done
-    args+=(-o ExitOnForwardFailure=yes -o BatchMode=yes -E "$SSH_LOG")
+    args+=(-o ExitOnForwardFailure=yes -E "$SSH_LOG")
     args+=("$SERVER_USER@$SERVER_HOST")
 
     local passphrase
@@ -308,20 +462,26 @@ EOF
     local -a command=()
     if [ -n "$passphrase" ]; then
         install_askpass
-        command=(env "SSH_ASKPASS=$ASKPASS_FILE" "SSH_ASKPASS_REQUIRE=force" "BM_ASKPASS_ACCOUNT=key-passphrase")
+        # 有口令时不要加 BatchMode，避免不同 OpenSSH 版本对 askpass 的处理差异
+        command=(env "SSH_ASKPASS=$ASKPASS_FILE" "SSH_ASKPASS_REQUIRE=force" "BM_ASKPASS_ACCOUNT=key-passphrase" "$SSH_BIN")
+    else
+        command=("$SSH_BIN" -o BatchMode=yes)
     fi
-    command+=("$SSH_BIN")
 
     "${command[@]}" "${args[@]}" </dev/null >/dev/null 2>&1 &
     local pid=$!
-    cleanup_askpass
     printf '%s' "$pid" > "$PID_FILE"
     TUNNEL_PID=$pid
-    log "隧道已启动（ssh PID $pid，转发 ${#forwards[@]} 个端口）"
+    log "隧道已启动（ssh PID ${pid}，转发 ${#forwards[@]} 个端口）"
 
     if ! wait_port "$LOCAL_PORT" 20; then
+        # 端口没起来时 ssh 可能还在等口令，先结束它再删 askpass，避免留下孤儿进程
+        kill "$pid" 2>/dev/null || true
+        cleanup_askpass
         return 1
     fi
+    # ssh 已完成认证并绑定端口，口令文件可以删了
+    cleanup_askpass
     return 0
 }
 
@@ -336,20 +496,56 @@ stop_tunnel() {
     kill -9 "$pid" 2>/dev/null || true
     rm -f "$PID_FILE"
     TUNNEL_PID=0
-    log "隧道已停止（PID $pid）"
+    log "隧道已停止（PID ${pid}）"
     return 0
 }
 
 # ---------------------------------------------------------------- 连接
 
 test_connection() {
-    local result
-    result="$(run_ssh -i "$KEY_PATH" -o BatchMode=no "$SERVER_USER@$SERVER_HOST" 'echo BM_OK' 2>&1)"
-    if printf '%s' "$result" | grep -q 'BM_OK'; then
+    # 专用客户端 key 通常被限制为只能转发端口，远端 echo 会被拒绝；
+    # 因此用一次临时端口转发来验证认证和转发权限，而不是执行远端命令。
+    local probe pid passphrase
+    probe="$(free_probe_port)" || {
+        say "[连接测试] 失败：本机没有空闲的探测端口"
+        return 1
+    }
+    local -a base=()
+    while IFS= read -r line; do
+        base+=("$line")
+    done <<EOF
+$(ssh_common_args)
+EOF
+    base+=(-i "$KEY_PATH" -N -L "127.0.0.1:$probe:127.0.0.1:$PANEL_PORT"
+        -o ExitOnForwardFailure=yes -E "$SSH_LOG")
+
+    local -a command=()
+    passphrase="$(keychain_get "key-passphrase")"
+    if [ -n "$passphrase" ]; then
+        install_askpass
+        command=(env "SSH_ASKPASS=$ASKPASS_FILE" "SSH_ASKPASS_REQUIRE=force" "BM_ASKPASS_ACCOUNT=key-passphrase" "$SSH_BIN")
+    else
+        command=("$SSH_BIN" -o BatchMode=yes)
+    fi
+    "${command[@]}" "${base[@]}" "$SERVER_USER@$SERVER_HOST" </dev/null >/dev/null 2>&1 &
+    pid=$!
+
+    if wait_port "$probe" 10; then
+        kill "$pid" 2>/dev/null || true
+        cleanup_askpass
         say "[连接测试] 成功：这把私钥可以登录 $SERVER_USER@$SERVER_HOST"
         return 0
     fi
-    say "[连接测试] 失败：$(printf '%s' "$result" | tail -3 | tr '\n' ' ')"
+    kill "$pid" 2>/dev/null || true
+    cleanup_askpass
+    local detail
+    detail="$(tail -3 "$SSH_LOG" 2>/dev/null | tr '\n' ' ')"
+    say "[连接测试] 失败：$detail"
+    case "$detail" in
+        *"Permission denied"*)
+            say "[连接测试] 排查：登录用户是否是服务器分配的账号（请填写服务器分配的客户端账号，不是 root）；私钥对应的公钥是否已授权；私钥是否选对。"
+            ;;
+    esac
     return 1
 }
 
@@ -377,7 +573,8 @@ connect_panel() {
         if confirm "已有隧道" "本机端口 $LOCAL_PORT 已被 ${name:-未知进程}(PID ${pid:-?}) 占用。隧道状态：$healthy
 
 点「继续」会结束它并重新建立本客户端的隧道；点「取消」则直接沿用已有隧道。"; then
-            if [ -n "$pid" ] && [ "${name:-}" = "ssh" ]; then
+            # macOS 的 ps -o comm= 返回完整路径（/usr/bin/ssh），取 basename 再比较
+            if [ -n "$pid" ] && [ "${name##*/}" = "ssh" ]; then
                 kill "$pid" 2>/dev/null || true
                 sleep 1
                 log "已结束遗留隧道 PID $pid"
@@ -434,13 +631,18 @@ disconnect_panel() {
 
 generate_key() {
     local target
-    target="$(osascript 2>/dev/null <<'APPLESCRIPT'
+    if [ "$UI_MODE" = "text" ]; then
+        # 终端模式没有文件选择框，直接输入路径
+        target="$(prompt_text "生成密钥" "新私钥保存路径" "$HOME/.ssh/id_ed25519")" || return 1
+    else
+        target="$(osascript 2>/dev/null <<'APPLESCRIPT'
 tell application "System Events"
     set r to choose file name with prompt "新私钥保存为（默认在 ~/.ssh）" default name "id_ed25519" default location (path to home folder)
     return POSIX path of r
 end tell
 APPLESCRIPT
 )" || return 1
+    fi
     [ -z "$target" ] && return 1
     if [ -f "$target" ]; then
         alert "文件已存在" "$target 已经存在，换一个名字。"
@@ -450,10 +652,9 @@ APPLESCRIPT
     chmod 700 "$(dirname "$target")" 2>/dev/null || true
 
     local passphrase=""
-    if prompt_secret "私钥口令（可留空）" "给私钥设个口令可以防止文件被拷走后直接使用。留空表示不设口令。" >/dev/null 2>&1; then
-        passphrase="$(prompt_secret "私钥口令（可留空）" "输入私钥口令，留空表示不设。" || true)"
-    fi
-    "$KEYGEN_BIN" -t ed25519 -f "$target" -N "$passphrase" -C 'bot-manager-client' >/dev/null 2>&1 || {
+    # 只弹一次口令输入框；取消等同于不设口令
+    passphrase="$(prompt_secret "私钥口令（可留空）" "给私钥设个口令可以防止文件被拷走后直接使用。留空表示不设口令。" || true)"
+    "$KEYGEN_BIN" -t ed25519 -f "$target" -N "$passphrase" -C 'bot-manager' >/dev/null 2>&1 || {
         alert "生成失败" "ssh-keygen 执行失败，请检查目录是否可写。"
         return 1
     }
@@ -473,15 +674,131 @@ $pub"
     fi
 }
 
-install_public_key() {
-    local pubfile="$KEY_PATH.pub"
-    if [ ! -f "$pubfile" ]; then
-        alert "找不到公钥" "同目录下没有 $KEY_PATH.pub。"
+# 取公钥文件：优先用同目录的 .pub；只有私钥时用 600 临时副本现场推导，
+# 避免原私钥权限过宽（例如下载来的 .pem 是 644）被 ssh-keygen 拒绝。
+resolve_public_key() {
+    RESOLVED_PUB=""
+    RESOLVED_KEY_TMP=""
+    RESOLVED_PUB_TMP=""
+    if [ -f "$KEY_PATH.pub" ]; then
+        RESOLVED_PUB="$KEY_PATH.pub"
+        return 0
+    fi
+    RESOLVED_KEY_TMP="$CFG_DIR/derive-key-$$"
+    RESOLVED_PUB_TMP="$CFG_DIR/derive-pub-$$"
+    cp "$KEY_PATH" "$RESOLVED_KEY_TMP" 2>/dev/null && chmod 600 "$RESOLVED_KEY_TMP"
+    if ! "$KEYGEN_BIN" -y -f "$RESOLVED_KEY_TMP" </dev/null > "$RESOLVED_PUB_TMP" 2>/dev/null || ! [ -s "$RESOLVED_PUB_TMP" ]; then
+        cleanup_resolved_key
         return 1
     fi
-    local server_password
-    server_password="$(prompt_secret "服务器登录密码" "输入 $SERVER_USER@$SERVER_HOST 的登录密码，用于把公钥追加到 authorized_keys。")" || return 1
-    [ -z "$server_password" ] && return 1
+    RESOLVED_PUB="$RESOLVED_PUB_TMP"
+    return 0
+}
+
+cleanup_resolved_key() {
+    [ -n "${RESOLVED_KEY_TMP:-}" ] && rm -f "$RESOLVED_KEY_TMP"
+    [ -n "${RESOLVED_PUB_TMP:-}" ] && rm -f "$RESOLVED_PUB_TMP"
+    RESOLVED_KEY_TMP=""
+    RESOLVED_PUB_TMP=""
+    RESOLVED_PUB=""
+}
+
+# 供图形界面显示/复制：把当前登录私钥对应的公钥打印到 stdout
+print_public_key() {
+    if ! resolve_public_key; then
+        say "找不到公钥：$KEY_PATH.pub 不存在，也无法从私钥推导（私钥可能有口令）"
+        say "可以手动执行：ssh-keygen -y -f \"$KEY_PATH\" > \"$KEY_PATH.pub\""
+        return 1
+    fi
+    cat "$RESOLVED_PUB"
+    cleanup_resolved_key
+    return 0
+}
+
+# 供图形界面调用：非交互生成 ed25519 密钥对（不设口令，权限 600）
+generate_key_pair() {
+    local target="${1:-}"
+    [ -n "$target" ] || { say "缺少保存路径"; return 2; }
+    case "$target" in "~/"*) target="$HOME/${target#\~/}" ;; esac
+    if [ -e "$target" ] || [ -e "$target.pub" ]; then
+        say "文件已存在：${target}（换一个名字，或先删除旧文件）"
+        return 1
+    fi
+    mkdir -p "$(dirname "$target")" || return 1
+    chmod 700 "$(dirname "$target")" 2>/dev/null || true
+    "$KEYGEN_BIN" -t ed25519 -N "" -C "bot-manager" -f "$target" </dev/null >/dev/null 2>&1 || {
+        say "生成失败：ssh-keygen 无法写入 $target"
+        return 1
+    }
+    chmod 600 "$target" 2>/dev/null || true
+    say "[生成密钥] 私钥：$target"
+    say "[生成密钥] 公钥：$target.pub"
+    cat "$target.pub"
+    return 0
+}
+
+# 客户端账号的 sshd 配置通常禁用密码登录，
+# 标准做法是用 root + 管理员私钥把公钥写进该账号的 authorized_keys。
+install_public_key_via_admin() {
+    local account="$1" pubfile="$2"
+    [ -f "$ADMIN_KEY_PATH" ] || return 2
+    case "$account" in ""|*[!A-Za-z0-9._-]*) return 2 ;; esac
+    local encoded output
+    encoded="$(base64 < "$pubfile" | tr -d '\n')"
+    output="$(run_admin_script 2>&1 <<REMOTE
+set -eu
+account='$account'
+encoded='$encoded'
+home="\$(getent passwd "\$account" | cut -d: -f6)"
+[ -n "\$home" ] || { echo BM_KEY_NO_USER; exit 3; }
+install -d -o "\$account" -g "\$account" -m 700 "\$home/.ssh"
+touch "\$home/.ssh/authorized_keys"
+line="\$(printf '%s' "\$encoded" | base64 -d)"
+grep -qxF "\$line" "\$home/.ssh/authorized_keys" 2>/dev/null || printf '%s\n' "\$line" >> "\$home/.ssh/authorized_keys"
+chmod 600 "\$home/.ssh/authorized_keys"
+chown "\$account:\$account" "\$home/.ssh/authorized_keys"
+echo BM_KEY_OK
+REMOTE
+)"
+    printf '%s' "$output" | grep -q BM_KEY_OK && return 0
+    say "[安装公钥] 管理员通道失败：$(printf '%s' "$output" | tail -2 | tr '\n' ' ')"
+    return 1
+}
+
+install_public_key() {
+    if ! resolve_public_key; then
+        alert "找不到公钥" "同目录下没有 $KEY_PATH.pub，也无法从私钥推导（私钥可能有口令）。
+请先在终端执行：
+ssh-keygen -y -f \"$KEY_PATH\" > \"$KEY_PATH.pub\""
+        return 1
+    fi
+    local pubfile="$RESOLVED_PUB"
+    [ -f "$KEY_PATH.pub" ] || say "[安装公钥] 未找到 .pub，已从私钥临时推导公钥"
+
+    # 优先管理员通道：客户端专用账号通常禁止密码登录
+    if [ -f "$ADMIN_KEY_PATH" ]; then
+        say "[安装公钥] 通过管理员私钥写入 $SERVER_USER 的 authorized_keys"
+        if install_public_key_via_admin "$SERVER_USER" "$pubfile"; then
+            cleanup_resolved_key
+            say "[安装公钥] 成功"
+            alert "已安装" "公钥已写入 $SERVER_USER 的 authorized_keys，现在可以点「测试连接」验证。"
+            return 0
+        fi
+        say "[安装公钥] 改为尝试服务器登录密码（客户端账号通常禁用密码，失败属正常）"
+    fi
+
+    local server_password=""
+    if [ "${BM_PASSWORD_STDIN:-0}" = "1" ]; then
+        # GUI 通过 stdin 管道传密码，避免出现在 argv 或环境变量里
+        IFS= read -r server_password || true
+    else
+        server_password="$(prompt_secret "服务器登录密码" "输入 $SERVER_USER@$SERVER_HOST 的登录密码，用于把公钥追加到 authorized_keys。")" || return 1
+    fi
+    [ -z "$server_password" ] && {
+        cleanup_resolved_key
+        say "[安装公钥] 没有可用的管理员私钥，也没有输入服务器登录密码，已取消"
+        return 1
+    }
 
     ensure_dirs
     local helper="$CFG_DIR/askpass-server-$$.sh"
@@ -497,115 +814,357 @@ install_public_key() {
         'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && echo BM_KEY_OK' \
         < "$pubfile" 2>&1)"
     rm -f "$helper"
+    cleanup_resolved_key
 
     if printf '%s' "$output" | grep -q 'BM_KEY_OK'; then
         say "[安装公钥] 成功"
         alert "已安装" "公钥已追加到服务器 authorized_keys，现在可以点「测试连接」验证。"
     else
         say "[安装公钥] 失败：$(printf '%s' "$output" | tail -3 | tr '\n' ' ')"
+        if [ "$SERVER_USER" != "root" ]; then
+            say "[安装公钥] 提示：客户端专用账号通常禁用密码登录。请在「设置…」里配置 root 管理员私钥路径，客户端会优先用它安装公钥。"
+        fi
         alert "安装失败" "$(printf '%s' "$output" | tail -5)"
+        return 1
     fi
 }
 
 # ---------------------------------------------------------------- 密码重置
+# 复用服务端既有脚本（root + 管理员私钥），不修改服务器。
+# 客户端私钥的 authorized_keys 是 restrict,command="/bin/false"，只能端口转发。
+
+reset_remote_panel() {
+    run_admin_script <<'REMOTE'
+set -eu
+python3 - <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import tempfile
+import time
+
+path = Path("/etc/bot-manager/credentials.json")
+if not path.is_file():
+    raise SystemExit("现有服务凭据不存在，请先检查服务端安装状态")
+backup = str(path) + ".bak." + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "." + secrets.token_hex(3)
+shutil.copy2(path, backup)
+os.chmod(backup, 0o600)
+password = secrets.token_urlsafe(18)
+salt = secrets.token_bytes(16)
+digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+fd, temporary = tempfile.mkstemp(prefix=".credentials.", dir=path.parent)
+try:
+    with os.fdopen(fd, "w") as handle:
+        json.dump({"username": "admin", "salt": salt.hex(), "hash": digest.hex()}, handle)
+        handle.write("\n")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+print("Username: admin")
+print("New password: " + password)
+print("Backup: " + backup)
+PY
+systemctl restart bot-manager.service
+systemctl is-active --quiet bot-manager.service
+printf 'Panel password reset completed. Save the password shown above.\n'
+REMOTE
+}
+
+reset_remote_astrbot() {
+    run_admin_script <<'REMOTE'
+set -eu
+config=/var/lib/astrbot/data/cmd_config.json
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+backup="$config.bak.dashboard-password.$stamp"
+cp -p "$config" "$backup"
+username="$(python3 - "$config" <<'PY'
+import json
+import sys
+payload = json.load(open(sys.argv[1], encoding="utf-8-sig"))
+print(str((payload.get("dashboard") or {}).get("username") or "astrbot"))
+PY
+)"
+password="$(python3 - <<'PY'
+import secrets
+print(secrets.token_urlsafe(18))
+PY
+)"
+helper="$(mktemp)"
+trap 'rm -f "$helper"' EXIT
+cat >"$helper" <<'PY'
+import sys
+from astrbot.cli.commands.cmd_conf import (
+    _load_config,
+    _save_config,
+    _set_dashboard_password,
+    _validate_dashboard_password,
+)
+
+password = sys.stdin.read().rstrip("\n")
+validated = _validate_dashboard_password(password)
+config = _load_config()
+_set_dashboard_password(config, validated)
+_save_config(config)
+PY
+chown astrbot:astrbot "$helper"
+chmod 0500 "$helper"
+if ! printf '%s\n' "$password" |
+  runuser -u astrbot -- sh -c \
+    'cd /var/lib/astrbot && HOME=/var/lib/astrbot exec /opt/astrbot/tools/astrbot/bin/python "$1"' \
+    sh "$helper"
+then
+  cp -p "$backup" "$config"
+  echo "AstrBot password command failed; configuration was restored." >&2
+  exit 1
+fi
+rm -f "$helper"
+trap - EXIT
+if ! systemctl restart astrbot.service; then
+  cp -p "$backup" "$config"
+  systemctl restart astrbot.service || true
+  echo "AstrBot restart failed; configuration was restored." >&2
+  exit 1
+fi
+attempt=0
+while [ "$attempt" -lt 40 ]; do
+  if systemctl is-active --quiet astrbot.service &&
+     ss -ltn 2>/dev/null | awk '$4 ~ /:6185$/ {found=1} END {exit !found}'; then
+    break
+  fi
+  attempt=$((attempt + 1))
+  sleep 0.5
+done
+if [ "$attempt" -ge 40 ]; then
+  cp -p "$backup" "$config"
+  systemctl restart astrbot.service || true
+  echo "AstrBot verification failed; configuration was restored." >&2
+  exit 1
+fi
+echo "AstrBot dashboard password reset completed."
+echo "  Username: $username"
+echo "  New password: $password"
+echo "  Backup: $backup"
+echo "Save the password now; it cannot be recovered later."
+REMOTE
+}
+
+reset_remote_snowluma() {
+    run_admin_script <<'REMOTE'
+set -eu
+container="$(docker ps -a --format '{{.Names}} {{.Image}}' | awk 'tolower($0) ~ /snowluma|snow-luma/ {print $1; exit}')"
+if [ -z "$container" ]; then
+  echo "SnowLuma container not found." >&2
+  exit 1
+fi
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+docker exec "$container" sh -c '
+  set -eu
+  file=/app/data/config/webui.json
+  if [ -f "$file" ]; then
+    cp "$file" "$file.bak.'"$stamp"'"
+    rm -f "$file"
+  fi
+'
+docker restart "$container" >/dev/null
+attempt=0
+password=""
+while [ "$attempt" -lt 30 ]; do
+  password="$(docker logs --since "$since" "$container" 2>&1 | sed -nE 's/.*(临时密码: |initial credentials: user=admin password=)([^[:space:]]+).*/\2/p' | tail -n 1)"
+  [ -n "$password" ] && break
+  attempt=$((attempt + 1))
+  sleep 1
+done
+if [ -z "$password" ]; then
+  echo "SnowLuma restarted, but the temporary password was not found in new logs." >&2
+  echo "Backup: /app/data/config/webui.json.bak.$stamp" >&2
+  exit 1
+fi
+echo "SnowLuma WebUI password reset completed."
+echo "  Username: admin"
+echo "  Temporary password: $password"
+echo "  Backup: /app/data/config/webui.json.bak.$stamp"
+echo "Sign in and replace the temporary password immediately."
+REMOTE
+}
+
+reset_remote_vnc() {
+    run_admin_script <<'REMOTE'
+set -eu
+container="$(docker ps -a --format '{{.Names}} {{.Image}}' | awk 'tolower($0) ~ /snowluma|snow-luma/ {print $1; exit}')"
+if [ -z "$container" ]; then
+  echo "SnowLuma container not found." >&2
+  exit 1
+fi
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+password="$(python3 - <<'PY'
+import secrets
+print(secrets.token_urlsafe(15))
+PY
+)"
+printf '%s\n' "$password" | docker exec -i "$container" sh -c '
+  set -eu
+  stamp="$1"
+  file=/app/data/config/vnc-password
+  backup="$file.bak.$stamp"
+  [ -f "$file" ] && cp -p "$file" "$backup"
+  IFS= read -r password
+  umask 077
+  printf "%s\n" "$password" >"$file"
+  chown root:root "$file"
+  chmod 600 "$file"
+' sh "$stamp"
+if ! docker restart "$container" >/dev/null; then
+  docker exec "$container" sh -c '
+    file=/app/data/config/vnc-password
+    backup="$file.bak.$1"
+    [ -f "$backup" ] && cp -p "$backup" "$file"
+  ' sh "$stamp" || true
+  echo "SnowLuma restart failed; the previous noVNC password was restored." >&2
+  exit 1
+fi
+attempt=0
+while [ "$attempt" -lt 40 ]; do
+  if docker exec "$container" sh -c \
+    'test -s /root/.vnc/passwd && pgrep -x x11vnc >/dev/null &&
+     python3 -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:6081/vnc.html\", timeout=2).read(1)"'; then
+    break
+  fi
+  attempt=$((attempt + 1))
+  sleep 0.5
+done
+if [ "$attempt" -ge 40 ]; then
+  docker exec "$container" sh -c '
+    set -eu
+    file=/app/data/config/vnc-password
+    backup="$file.bak.$1"
+    [ -f "$backup" ] && cp -p "$backup" "$file"
+  ' sh "$stamp" || true
+  docker restart "$container" >/dev/null || true
+  echo "noVNC verification failed; the previous password was restored." >&2
+  exit 1
+fi
+echo "noVNC password reset completed."
+echo "  Username: none"
+echo "  New password: $password"
+echo "  Backup: /app/data/config/vnc-password.bak.$stamp"
+echo "Save the password now; use QQ scan / noVNC to sign in."
+REMOTE
+}
 
 reset_password() {
-    local choice
-    choice="$(osascript 2>/dev/null <<'APPLESCRIPT'
-tell application "System Events"
-    set r to choose from list {"AstrBot（6185，账号 astrbot）", "SnowLuma（5099，账号 admin）", "noVNC / VNC（6081，密码最长 8 位）"} with title "重置哪个服务的密码？" with prompt "通过 SSH 在服务器上执行，改完会立刻用新密码试登录。" default items {"AstrBot（6185，账号 astrbot）"}
-    return item 1 of r
-end tell
-APPLESCRIPT
-)" || return 1
-    [ -z "$choice" ] && return 1
+    if ! settings_complete; then
+        alert "还没有配置" "请先在「设置」里填服务器地址、用户和私钥路径。"
+        return 1
+    fi
+    if [ ! -f "$ADMIN_KEY_PATH" ]; then
+        alert "缺少管理员私钥" "密码重置需要 root 管理员私钥：
+$ADMIN_KEY_PATH
 
-    local target max_len
-    case "$choice" in
-        AstrBot*)  target="astrbot";  max_len=128 ;;
-        SnowLuma*) target="snowluma"; max_len=128 ;;
-        *)         target="vnc";      max_len=8 ;;
-    esac
-
-    local password
-    password="$(prompt_secret "重置 $target 密码" "输入新密码（至少 8 位，不能含空格，最多 $max_len 位）。")" || return 1
-    [ ${#password} -lt 8 ] && { alert "密码太短" "至少 8 位。"; return 1; }
-    [ ${#password} -gt "$max_len" ] && { alert "密码太长" "最多 $max_len 位。"; return 1; }
-    case "$password" in *[[:space:]]*) alert "格式不支持" "不能包含空格等空白字符。"; return 1 ;; esac
-
-    local again
-    again="$(prompt_secret "确认密码" "再输入一次。")" || return 1
-    [ "$password" != "$again" ] && { alert "两次不一致" "请重新执行重置。"; return 1; }
-
-    say "正在重置 $target 密码…"
-    local output
-    output="$(printf '%s\n' "$password" | run_ssh \
-        -o BatchMode=no "$SERVER_USER@$SERVER_HOST" \
-        "python3 $RESET_SCRIPT --target $target" 2>&1)"
-
-    local json
-    json="$(printf '%s' "$output" | grep -E '^\{.*\}$' | tail -1)"
-    if [ -z "$json" ]; then
-        say "[$target] 没有拿到服务端结果：$(printf '%s' "$output" | tail -3 | tr '\n' ' ')"
-        alert "重置失败" "没有拿到服务端结果：
-
-$(printf '%s' "$output" | tail -6)"
+客户端私钥只能转发端口，不能执行服务器命令。
+请在「设置」里填写管理员私钥路径。"
         return 1
     fi
 
-    local ok message detail
-    ok="$(printf '%s' "$json" | sed -n 's/.*"ok"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p')"
-    message="$(printf '%s' "$json" | sed -n 's/.*"message"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-    detail="$(printf '%s' "$json" | sed -n 's/.*"detail"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+    # 可选参数供 GUI 直接指定目标；不带参数时走原来的菜单选择
+    local choice target requested="${1:-}"
+    case "$requested" in
+        panel)
+            target="panel"; choice="集成平台（面板，账号 admin）" ;;
+        astrbot)
+            target="astrbot"; choice="AstrBot（6185，账号 astrbot）" ;;
+        snowluma)
+            target="snowluma"; choice="SnowLuma（5099，账号 admin）" ;;
+        vnc)
+            target="vnc"; choice="noVNC / VNC（6081）" ;;
+        "")
+            choice="$(choose_list "重置哪个服务的密码？" "通过管理员 SSH 在服务器上执行；旧密码立即失效，新密码只显示一次。" \
+                "集成平台（面板，账号 admin）" "AstrBot（6185，账号 astrbot）" \
+                "SnowLuma（5099，账号 admin）" "noVNC / VNC（6081）")" || return 1
+            [ -z "$choice" ] && return 1
+            case "$choice" in
+                集成平台*) target="panel" ;;
+                AstrBot*)  target="astrbot" ;;
+                SnowLuma*) target="snowluma" ;;
+                *)         target="vnc" ;;
+            esac
+            ;;
+        *)
+            say "未知的重置目标：${requested}（可用：panel / astrbot / snowluma / vnc）"
+            return 2
+            ;;
+    esac
 
-    say "[$target] $message"
-    [ -n "$detail" ] && say "  $detail"
-    if [ "$ok" = "true" ]; then
-        if [ "$target" = "astrbot" ]; then
-            keychain_set "panel-password" "$password"
-        fi
-        alert "密码已重置" "$message
-
-$detail"
-    else
-        alert "重置失败" "服务端返回：$message
-
-$detail"
+    if ! confirm "重置 $choice" "会备份现有配置并重启对应服务，当前密码立即失效，新密码只显示一次。继续吗？"; then
+        return 1
     fi
+
+    say "正在通过管理员通道重置 $choice 密码…"
+    local output rc
+    case "$target" in
+        panel)    output="$(reset_remote_panel 2>&1)";    rc=$? ;;
+        astrbot)  output="$(reset_remote_astrbot 2>&1)";  rc=$? ;;
+        snowluma) output="$(reset_remote_snowluma 2>&1)"; rc=$? ;;
+        vnc)      output="$(reset_remote_vnc 2>&1)";      rc=$? ;;
+    esac
+
+    if [ "$rc" -ne 0 ]; then
+        say "[$target] 重置失败：$(printf '%s' "$output" | tail -3 | tr '\n' ' ')"
+        alert "重置失败" "$(printf '%s' "$output" | tail -8)"
+        return 1
+    fi
+
+    local password
+    password="$(printf '%s\n' "$output" | sed -nE 's/^[[:space:]]*(New password|Temporary password):[[:space:]]*//p' | tail -1)"
+    if [ -z "$password" ]; then
+        say "[$target] 服务端没有返回新密码"
+        alert "结果异常" "$(printf '%s' "$output" | tail -8)"
+        return 1
+    fi
+
+    printf '%s' "$password" | pbcopy
+    [ "$target" = "panel" ] && keychain_set "panel-password" "$password"
+    say "[$target] 密码已重置，已复制到剪贴板"
+    alert "密码已重置" "$(printf '%s' "$output" | tail -8)
+
+新密码已复制到剪贴板，请立刻保存。"
 }
 
 # ---------------------------------------------------------------- 设置
 
 save_from_prompts() {
-    write_settings "$SERVER_HOST" "$SERVER_PORT" "$SERVER_USER" "$KEY_PATH" "$LOCAL_PORT" "$OPEN_BROWSER" "$PANEL_USER"
+    write_settings "$SERVER_HOST" "$SERVER_PORT" "$SERVER_USER" "$KEY_PATH" "$LOCAL_PORT" "$OPEN_BROWSER" "$PANEL_USER" "$ADMIN_KEY_PATH"
 }
 
 run_settings() {
-    local host port user key local_port
+    local host port user key local_port admin_key
     host="$(prompt_text "服务器地址" "服务器 IP 或域名" "${SERVER_HOST:-}")" || return
     port="$(prompt_text "SSH 端口" "默认 22" "${SERVER_PORT:-22}")" || return
-    user="$(prompt_text "登录用户" "通常是 root" "${SERVER_USER:-root}")" || return
+    user="$(prompt_text "登录用户" "服务器分配的客户端账号（不是 root）" "${SERVER_USER:-}")" || return
     key="$(prompt_text "私钥文件" "私钥的完整路径，例如 ~/.ssh/id_ed25519" "${KEY_PATH:-$HOME/.ssh/id_ed25519}")" || return
     case "$key" in "~/"*) key="$HOME/${key#\~/}" ;; esac
+    admin_key="$(prompt_text "管理员私钥" "密码重置用的 root 私钥；客户端私钥只能转发端口" "${ADMIN_KEY_PATH:-$HOME/.ssh/bot_manager_admin__}")" || return
+    case "$admin_key" in "~/"*) admin_key="$HOME/${admin_key#\~/}" ;; esac
     local_port="$(prompt_text "本地端口" "隧道在本机监听的端口" "${LOCAL_PORT:-$PANEL_PORT}")" || return
 
-    SERVER_HOST="$host"; SERVER_PORT="$port"; SERVER_USER="$user"; KEY_PATH="$key"; LOCAL_PORT="$local_port"
-    write_settings "$SERVER_HOST" "$SERVER_PORT" "$SERVER_USER" "$KEY_PATH" "$LOCAL_PORT" "$OPEN_BROWSER" "$PANEL_USER"
+    SERVER_HOST="$host"; SERVER_PORT="$port"; SERVER_USER="$user"; KEY_PATH="$key"; LOCAL_PORT="$local_port"; ADMIN_KEY_PATH="$admin_key"
+    write_settings "$SERVER_HOST" "$SERVER_PORT" "$SERVER_USER" "$KEY_PATH" "$LOCAL_PORT" "$OPEN_BROWSER" "$PANEL_USER" "$ADMIN_KEY_PATH"
 
     if ! [ -f "$KEY_PATH" ]; then
         alert "私钥不存在" "$KEY_PATH 不存在，请重新选择。"
         return
     fi
-    if prompt_secret "私钥口令" "如果这把私钥有口令，填一次会存进钥匙串；没有口令就点取消。" >/dev/null 2>&1; then
-        local pass
-        pass="$(prompt_secret "私钥口令" "输入私钥口令（存钥匙串，下次自动使用）。" || true)"
-        [ -n "$pass" ] && keychain_set "key-passphrase" "$pass"
-    fi
-    if prompt_secret "面板密码" "面板 admin 的密码，用于「复制密码」（可留空）。" >/dev/null 2>&1; then
-        local panel_pw
-        panel_pw="$(prompt_secret "面板密码" "输入面板登录密码。" || true)"
-        [ -n "$panel_pw" ] && keychain_set "panel-password" "$panel_pw"
-    fi
+    # 每个口令只弹一次输入框；取消或留空表示不存
+    local pass panel_pw
+    pass="$(prompt_secret "私钥口令" "如果这把私钥有口令，填一次会存进钥匙串；没有口令就点取消。" || true)"
+    [ -n "$pass" ] && keychain_set "key-passphrase" "$pass"
+    panel_pw="$(prompt_secret "面板密码" "面板 admin 的密码，用于「复制密码」（可留空）。" || true)"
+    [ -n "$panel_pw" ] && keychain_set "panel-password" "$panel_pw"
     say "设置已保存：$SERVER_USER@$SERVER_HOST:$SERVER_PORT → $LOCAL_PORT"
 }
 
@@ -642,20 +1201,16 @@ main_menu() {
     fi
 
     local choice
-    choice="$(osascript 2>/dev/null <<APPLESCRIPT
-tell application "System Events"
-    set r to choose from list {"连接并打开面板", "测试连接", "断开连接", "重置服务密码", "生成密钥…", "安装公钥到服务器…", "复制面板密码", "设置…", "查看日志", "退出"} with title "$APP_NAME $APP_VERSION" with prompt "$(escape_applescript "$status")" default items {"连接并打开面板"}
-    return item 1 of r
-end tell
-APPLESCRIPT
-)" || exit 0
+    choice="$(choose_list "$APP_NAME $APP_VERSION" "$status" \
+        "连接并打开面板" "测试连接" "断开连接" "重置服务密码" \
+        "生成密钥…" "安装公钥到服务器…" "复制面板密码" "设置…" "查看日志" "退出")" || exit 0
     [ -z "$choice" ] && exit 0
 
     case "$choice" in
         "连接并打开面板") connect_panel ;;
         "测试连接")
             if ! settings_complete; then alert "还没有配置" "先到「设置」里填服务器和私钥。"; run_settings; main_menu; return; fi
-            test_connection && alert "连接成功" "这把私钥可以登录 $SERVER_USER@$SERVER_HOST。" || alert "连接失败" "看日志：$LOG_FILE"
+            test_connection && alert "连接成功" "这把私钥可以登录 $SERVER_USER@${SERVER_HOST}。" || alert "连接失败" "看日志：$LOG_FILE"
             main_menu ;;
         "断开连接") disconnect_panel; main_menu ;;
         "重置服务密码") reset_password; main_menu ;;
@@ -689,14 +1244,22 @@ self_test() {
     command -v lsof >/dev/null 2>&1; check "lsof 可用" $?
     command -v curl >/dev/null 2>&1; check "curl 可用" $?
 
-    local tmp
+    local tmp backup=""
     tmp="$(mktemp -d)"
-    write_settings "example.com" "22" "root" "/tmp/key" "17321" "true" "admin" >/dev/null 2>&1
-    cp "$CFG_FILE" "$tmp/s.json" 2>/dev/null
-    [ -s "$tmp/s.json" ]; check "设置文件可写入" $?
-    cp "$tmp/s.json" "$CFG_FILE" 2>/dev/null
+    # 自检会写一份假配置，先备份真实配置，结束后原样恢复，避免把用户设置冲掉
+    if [ -f "$CFG_FILE" ]; then
+        backup="$tmp/original.json"
+        cp "$CFG_FILE" "$backup" 2>/dev/null
+    fi
+    write_settings "example.com" "22" "root" "/tmp/key" "17321" "true" "admin" "/tmp/admin_key" >/dev/null 2>&1
+    [ -s "$CFG_FILE" ]; check "设置文件可写入" $?
     load_settings
     [ "$SERVER_HOST" = "example.com" ]; check "设置可回读" $?
+    if [ -n "$backup" ]; then
+        cp "$backup" "$CFG_FILE" 2>/dev/null
+    else
+        rm -f "$CFG_FILE"
+    fi
     rm -rf "$tmp"
 
     keychain_set "selftest" "value-123" >/dev/null 2>&1
@@ -729,13 +1292,14 @@ diagnose() {
             tail -8 "$SSH_LOG" 2>/dev/null
             return 1
         fi
-        say "[隧道] 已启动（PID $TUNNEL_PID）"
+        say "[隧道] 已启动（PID ${TUNNEL_PID}）"
     fi
-    local port state
-    for port in $SERVICE_PORTS; do
+    local pair local_svc state
+    for pair in $SERVICE_FORWARDS; do
+        local_svc="${pair%%:*}"
         state="未监听"
-        port_listening "$port" && state="已转发"
-        say "[转发] $port -> $state"
+        port_listening "$local_svc" && state="已转发"
+        say "[转发] $local_svc -> $state"
     done
     if panel_healthy "$LOCAL_PORT"; then
         say "[面板] /api/health 200，链路可用"
@@ -761,8 +1325,40 @@ case "${1:-}" in
         ;;
     --diagnose)
         ensure_dirs
+        [ "$UI_MODE" = "gui" ] && detect_ui
         diagnose
         exit $?
+        ;;
+    --action)
+        # 供图形客户端调用：--action <test|connect|disconnect|reset|install-key|gen-key|pub-key|log> [参数]
+        action="${2:-}"; arg="${3:-}"
+        ensure_dirs
+        load_settings
+        case "$action" in
+            test|connect|reset|install-key)
+                if ! settings_complete; then
+                    say "还没有配置：请先在设置里填写服务器地址、用户和私钥路径。"
+                    exit 3
+                fi
+                ;;
+            disconnect|log|gen-key|pub-key) ;;
+            *)
+                say "未知动作：${action:-（空）}（可用：test / connect / disconnect / reset / install-key / gen-key / pub-key / log）"
+                exit 2
+                ;;
+        esac
+        case "$action" in
+            test)        test_connection; exit $? ;;
+            connect)     connect_panel; exit $? ;;
+            disconnect)  disconnect_panel; exit $? ;;
+            reset)       reset_password "$arg"; exit $? ;;
+            install-key) BM_PASSWORD_STDIN=1 install_public_key; exit $? ;;
+            gen-key)     generate_key_pair "$arg"; exit $? ;;
+            pub-key)
+                [ -n "$KEY_PATH" ] || { say "还没有配置登录私钥"; exit 3; }
+                print_public_key; exit $? ;;
+            log)         show_log; exit 0 ;;
+        esac
         ;;
     --version)
         printf '%s %s\n' "$APP_NAME" "$APP_VERSION"
@@ -770,9 +1366,10 @@ case "${1:-}" in
         ;;
     --help|-h)
         cat <<HELP
-$APP_NAME $APP_VERSION（macOS）
+$APP_NAME ${APP_VERSION}（macOS）
 
-  （无参数）      打开图形菜单
+  （无参数）      打开终端菜单（BM_UI_MODE=gui 用图形菜单）
+  --action 动作   供图形客户端调用：test / connect / disconnect / reset / install-key / gen-key / pub-key / log
   --selftest     环境自检：ssh / 钥匙串 / 配置读写 / 端口探测
   --diagnose     链路诊断：连接测试 → 建隧道 → 四个端口 → 面板健康检查
   --version      版本号
@@ -787,6 +1384,11 @@ load_settings
 # 供自动化测试 source 使用：只定义函数与常量，不进菜单
 if [ "${BM_SOURCE_ONLY:-0}" = "1" ]; then
     return 0 2>/dev/null || exit 0
+fi
+
+[ "$UI_MODE" = "gui" ] && detect_ui
+if [ "$UI_MODE" = "text" ]; then
+    say "使用终端菜单（图形菜单：BM_UI_MODE=gui）。"
 fi
 
 main_menu

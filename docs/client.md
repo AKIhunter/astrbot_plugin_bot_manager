@@ -26,8 +26,8 @@
 
 | | Windows | macOS |
 | --- | --- | --- |
-| 文件 | `client/BotManagerClient.ps1`（+ 单文件 exe） | `client/macos/bot-manager.command` |
-| 界面 | PowerShell + WinForms | bash + `osascript` 原生对话框 |
+| 文件 | `client/BotManagerClient.ps1`（+ 单文件 exe） | `client/macos/BotManagerClient.app` + `bot-manager.command` |
+| 界面 | PowerShell + WinForms | 原生 AppKit 窗口 + 终端菜单 |
 | 凭据存储 | DPAPI（按当前 Windows 账户加密） | 钥匙串（service `bot-manager-client`） |
 | 口令私钥 | `ssh-keygen` 解出临时副本，断开即删 | `SSH_ASKPASS` 临时喂口令，不产生副本 |
 | 详见 | 本文（下半部分默认讲 Windows） | [macOS 说明](../client/macos/README.md) |
@@ -39,8 +39,9 @@
 - **Windows 源码**：`client/BotManagerClient.ps1`，用 `run-client.vbs` 或
   `powershell -NoProfile -STA -ExecutionPolicy Bypass -File BotManagerClient.ps1` 启动。
 - **macOS**：Release 附件 `BotManagerClient-macos-*.zip`，解压后双击
-  `bot-manager.command`；首次运行需右键「打开」或在终端
-  `xattr -d com.apple.quarantine` 放行。详见 [macOS 说明](../client/macos/README.md)。
+  `BotManagerClient.app`；也可以运行同目录的 `bot-manager.command` 使用终端菜单。
+  首次运行需右键「打开」或在终端 `xattr -dr com.apple.quarantine` 放行。
+  详见 [macOS 说明](../client/macos/README.md)。
 
 依赖 Windows 10/11 自带的 OpenSSH（`ssh.exe`、`ssh-keygen.exe`）与 PowerShell 5.1，
 不需要额外运行时。

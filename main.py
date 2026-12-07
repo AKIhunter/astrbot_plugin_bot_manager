@@ -41,7 +41,7 @@ MINIMUM_BALANCE_CHECK_SECONDS = 60
 CATALOG_PATH = NOTIFICATION_STATE_PATH.with_name("command-catalog.json")
 CREDENTIAL_STATE_PATH = NOTIFICATION_STATE_PATH.with_name("credential-sync.json")
 TERMINAL_NOTIFICATION_STATES = {"sent", "unknown"}
-PLUGIN_VERSION = "2.2.6"
+PLUGIN_VERSION = "2.2.7"
 # 凭据下发：只在插件配置变化时推一次，避免把面板里手工改的值盖掉。
 DEFAULT_CREDENTIAL_SYNC_MINUTES = 30
 MINIMUM_CREDENTIAL_SYNC_SECONDS = 300
@@ -367,7 +367,7 @@ class MeteredStream:
     "astrbot_plugin_usage_telemetry",
     "Bot Manager",
     "统一模型和搜索计量、余额提醒及完整指令查询",
-    "2.2.6",
+    "2.2.7",
 )
 class UsageTelemetryPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):

@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/AKIhunter/astrbot_plugin_bot_manager/releases"><img src="https://img.shields.io/github/v/release/AKIhunter/astrbot_plugin_bot_manager?style=flat-square&color=3b82f6&label=release" alt="release"></a>
-  <img src="https://img.shields.io/badge/%E6%8F%92%E4%BB%B6-2.2.6-8b5cf6?style=flat-square" alt="plugin">
+  <img src="https://img.shields.io/badge/%E6%8F%92%E4%BB%B6-2.2.7-8b5cf6?style=flat-square" alt="plugin">
   <img src="https://img.shields.io/badge/AstrBot-%E2%89%A5%204.29.0-06b6d4?style=flat-square" alt="astrbot">
   <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Linux%20%7C%20Windows%20%7C%20macOS-10b981?style=flat-square" alt="platform">
   <img src="https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E4%BB%85%E6%A0%87%E5%87%86%E5%BA%93-f59e0b?style=flat-square" alt="deps">
@@ -155,8 +155,8 @@ sudo sh service/install-server.sh service
 
 | | Windows | macOS |
 | :--- | :--- | :--- |
-| 文件 | `BotManagerClient.exe`（单文件） | `bot-manager.command`（单脚本） |
-| 界面 | PowerShell + WinForms | bash + `osascript` 原生对话框 |
+| 文件 | `BotManagerClient.exe`（单文件） | `BotManagerClient.app` + `bot-manager.command` |
+| 界面 | PowerShell + WinForms | 原生 AppKit 窗口 + 终端菜单 |
 | 凭据 | DPAPI（按当前用户加密） | 钥匙串（`bot-manager-client`） |
 | 口令私钥 | 解出临时副本，断开即删 | `SSH_ASKPASS` 临时喂，**不留副本** |
 | 自检 | `-SelfTest` / `-Diagnose` | `--selftest` / `--diagnose` |
@@ -207,8 +207,8 @@ sudo sh service/install-server.sh service
 | :--- | :--- |
 | `astrbot-plugin-bot-manager-*.zip` | 插件包，解压后放进 AstrBot 插件目录 |
 | `BotManagerClient.exe` | Windows 客户端，双击即用 |
-| `BotManagerClient-macos-*.zip` | macOS 客户端（脚本 + 说明） |
-| `SHA256SUMS.txt` | 上述文件的校验值 |
+| `BotManagerClient-macos-*.zip` | macOS 客户端（App + 脚本 + 说明） |
+| `SHA256SUMS` | 上述文件的校验值 |
 
 <details>
 <summary><b>展开：仓库为什么既有根目录又有 service/</b></summary>
@@ -326,14 +326,14 @@ ssh -N -o ExitOnForwardFailure=yes \
   </sub>
 </div>
 
-## 2.2.6 插件更新日志
+## 2.2.7 插件更新日志
 
 ![Bot Manager](.github/img/Banner.png)
 
 ### 能做什么与使用指令
 
-沿用上方计量、余额提醒与指令查询功能，本版修复 Token 数值写入边界。
+沿用上方计量、余额提醒与指令查询功能，本版修复 macOS 客户端端口映射与 bash 3.2 兼容性。
 
 ### 第一次使用与兼容性
 
-沿用上方安装配置步骤；升级保留原凭据、统计数据库和面板客户端。本轮只升级 AstrBot 插件，面板与客户端版本不变，变化见[更新日志](CHANGELOG.md)。
+沿用上方安装配置步骤；升级保留原凭据、统计数据库和客户端配置。macOS 客户端资产更新为 2.2.7，变化见[更新日志](CHANGELOG.md)。
